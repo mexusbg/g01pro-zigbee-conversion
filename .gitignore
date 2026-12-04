@@ -1,0 +1,8 @@
+/out/
+/vendor/
+/.venv/
+__pycache__/
+*.bin
+*.gbl
+*.key
+*.pem

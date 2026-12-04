@@ -1,0 +1,97 @@
+diff --git a/component/common/example/ota_http/example_ota_http.c b/component/common/example/ota_http/example_ota_http.c
+--- a/component/common/example/ota_http/example_ota_http.c
++++ b/component/common/example/ota_http/example_ota_http.c
+@@ -32,2 +32,33 @@
+ #ifdef HTTP_OTA_UPDATE
++#ifdef CONFIG_PLATFORM_8721D
++#include "g01pro-recovery-button.h"
++#include "g01pro-bridge-rollback.h"
++
++#define G01PRO_ZIGBEE_RESET _PA_28
++#define G01PRO_ZIGBEE_BOOT  _PB_4
++#define G01PRO_LED_RED      _PA_25
++
++static void g01pro_enter_gecko(void)
++{
++    gpio_t reset, boot, red;
++    gpio_init(&reset, G01PRO_ZIGBEE_RESET);
++    gpio_init(&boot, G01PRO_ZIGBEE_BOOT);
++    gpio_write(&reset, 0);
++    gpio_write(&boot, 0);
++    gpio_dir(&reset, PIN_OUTPUT);
++    gpio_dir(&boot, PIN_OUTPUT);
++    vTaskDelay(pdMS_TO_TICKS(250));
++    gpio_write(&reset, 1);
++    vTaskDelay(pdMS_TO_TICKS(500));
++    gpio_write(&boot, 1);
++
++    printf("\n[G01Pro] Gecko recovery requested\n");
++    gpio_init(&red, G01PRO_LED_RED);
++    gpio_write(&red, 1);
++    gpio_dir(&red, PIN_OUTPUT);
++    for (unsigned int i = 0; i < 3; i++) {
++        gpio_write(&red, 0);
++        vTaskDelay(pdMS_TO_TICKS(150));
++        gpio_write(&red, 1);
++        vTaskDelay(pdMS_TO_TICKS(150));
++    }
++}
++#endif
+ void http_update_ota_task(void *param){
+@@ -43,5 +74,5 @@
+     gpio_init(&push_btn, PUSH_BTN);
+     gpio_dir(&push_btn, PIN_INPUT);     // Direction: Input
+-    gpio_mode(&push_btn, PullNone);       // No pull
++    gpio_mode(&push_btn, PullUp);
+ 	
+ #if defined(configENABLE_TRUSTZONE) && (configENABLE_TRUSTZONE == 1)
+@@ -52,5 +83,17 @@ void http_update_ota_task(void *param){
+ 	printf("\n\r\n\r\n\r\n\r<<<<<< OTA HTTP Example >>>>>>>\n\r\n\r\n\r\n\r");
+ 
++#ifdef CONFIG_PLATFORM_8721D
++    g01pro_button_t button = { .stable_pressed = 1 };
++    int held_at_start = !gpio_read(&push_btn);
++    unsigned int feedback_end = 0;
++    gpio_t red;
++    gpio_init(&red, G01PRO_LED_RED);
++    gpio_write(&red, held_at_start);
++    gpio_dir(&red, PIN_OUTPUT);
++    printf("\n[G01Pro] Recovery bridge r2 button window\n");
++    for (unsigned int i = 0; i < G01PRO_BUTTON_WINDOW; i++) {
++        const int pressed = !gpio_read(&push_btn);
++        if (held_at_start && !pressed) {
++            held_at_start = 0;
++            gpio_write(&red, 0);
++        }
++        if (feedback_end && i == feedback_end) {
++            gpio_write(&red, 0);
++        }
++        if (held_at_start && i == G01PRO_ROLLBACK_HOLD_TICKS) {
++            if (g01pro_restore_previous_bridge()) {
++                gpio_write(&red, 0);
++                while (!gpio_read(&push_btn)) {
++                    vTaskDelay(pdMS_TO_TICKS(G01PRO_BUTTON_SAMPLE_MS));
++                }
++                ota_platform_reset();
++            }
++            vTaskDelete(NULL);
++            return;
++        }
++        const unsigned int previous_clicks = button.clicks;
++        if (g01pro_button_sample(&button, pressed)) {
++            g01pro_enter_gecko();
++            vTaskDelete(NULL);
++            return;
++        }
++        if (!previous_clicks && button.clicks == 1) {
++            gpio_write(&red, 1);
++            feedback_end = i + G01PRO_FIRST_TAP_FEEDBACK;
++        }
++        vTaskDelay(pdMS_TO_TICKS(G01PRO_BUTTON_SAMPLE_MS));
++    }
++    gpio_write(&red, 1);
++#else
+ 	vTaskDelay(5000);
++#endif
+ 
+ 	int counter = 0;
