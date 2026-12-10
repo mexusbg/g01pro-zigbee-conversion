@@ -14,6 +14,35 @@ bash bridge/build.sh ~/ambd_sdk_GW018-DM out/bridge out/maintenance.pem 192.0.2.
 
 Replace `192.0.2.10` with the maintenance server's reachable IPv4 address. Keep the certificate and matching private key so the hub continues to trust later updates. The builder checks out `f144bf1b19dc869730ef09fc2515760245a26a97` for both builds, verifies the OTA wrapper, and checks that the two bootloader images match the upstream build.
 
+### r13 health build (canary)
+
+r13 replaces the two-thread TCP bridge with one session task. A new client evicts a stale one, client sockets get TCP keepalive and a send timeout, and UART writes give up after 2 seconds of CTS stall. If the radio stays silent after host traffic, the bridge pulses the ZS3L reset line. A health task feeds the hardware watchdog only while the bridge, the maintenance task and Wi-Fi make progress. The sources are in [health/](health/).
+
+```bash
+G01PRO_BRIDGE_HEALTH=1 G01PRO_WATCHDOG_ENFORCE=0 G01PRO_RADIO_AUTORESET=0 \
+  bash bridge/build.sh ~/ambd_sdk_GW018-DM out/bridge out/maintenance.pem 192.0.2.10
+```
+
+This builds r11 and also `G01Pro-WBRG1-r13-OTA_All.bin`. r13 recognizes both the upstream bridge and that r11 build for button rollback. So update to r11 first, then OTA r13, and r11 stays in the other slot.
+
+- `G01PRO_WATCHDOG_ENFORCE=0` is canary mode. The watchdog never resets the hub. A failed check only shows as `live=N` in the probe, where N is the check that would have reset it.
+- `G01PRO_RADIO_AUTORESET=0` never pulses the radio's reset line.
+- Leave out either option to enable that recovery. Neither recovery has been tested on hardware yet.
+
+r13 ran on the test G01Pro in canary mode from December 9, 2026. After 4 h 51 min it had one Zigbee2MQTT session and every fault counter at 0. The build used both canary options.
+
+The probe also reports free heap and the bridge counters, which `serve-maintenance.py` prints in its `Diagnostics:` line:
+
+| Field | Meaning |
+| --- | --- |
+| `sessions` | TCP clients accepted since boot |
+| `evictions` | Clients replaced by a new connection |
+| `uart_stalls` | UART writes dropped after a 2-second CTS stall |
+| `silences` | Times the radio stayed silent for 10 seconds after host traffic |
+| `radio_resets` | ZS3L reset pulses sent |
+| `send_failures` | Failed TCP sends to the client |
+| `live` | 0 while healthy, otherwise the liveness check that failed |
+
 ## First flash over UART
 
 1. Disconnect power and confirm the pins for your board. Connect 3.3 V logic UART with common ground. Wire WBRG1 LOG_TX (PA7) to adapter RX and LOG_RX (PA8) to adapter TX. Power the hub through its own Micro-USB port and leave the adapter's power lead disconnected. [WBRG1 datasheet](https://developer.tuya.com/en/docs/iot/wbrg1-module-datasheet?id=Ka015vo8tfztz)
@@ -37,7 +66,7 @@ python3 bridge/serve-maintenance.py probe --bind 192.0.2.10 --gateway 192.0.2.20
   --cert out/maintenance.pem --key out/maintenance.key
 ```
 
-Use `ota` in place of `probe` and add `--image out/bridge/G01Pro-WBRG1-r11-OTA_All.bin --sha256 <digest>` to serve an update. After it reboots, run `probe` again to verify the running build. Use `gecko` to request the radio's bootloader through its hardware pins, with Zigbee2MQTT stopped. See the [radio guide](../radio/README.md).
+Use `ota` in place of `probe` and add `--image out/bridge/G01Pro-WBRG1-r11-OTA_All.bin --sha256 <digest>` to serve an update (or the `r13` image after r11 is installed). After it reboots, run `probe` again to verify the running build. Use `gecko` to request the radio's bootloader through its hardware pins, with Zigbee2MQTT stopped. See the [radio guide](../radio/README.md).
 
 ### Physical recovery and update
 

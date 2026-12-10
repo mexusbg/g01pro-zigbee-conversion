@@ -1,0 +1,656 @@
+/*
+ * G01Pro Wi-Fi-to-UART bridge, r13 (the fixed r12). Running on a G01Pro as a
+ * canary since December 9, 2026, built with G01PRO_WATCHDOG_ENFORCE=0 and
+ * G01PRO_RADIO_AUTORESET=0. The enforced watchdog and radio reset are untested.
+ *
+ * Drop-in replacement for
+ *   component/common/example/socket_tcp_trx/example_socket_tcp_trx_1.c
+ * Entry point and port are unchanged: example_socket_tcp_trx_1(), TCP 80,
+ * UART0 PA18/PA19 with RTS/CTS on PA16/PA17 at 115200 8N1.
+ *
+ * What changes versus the original file and why:
+ *  1. One session task owns the client socket and the UART. The old design used
+ *     a tx_thread and an rx_thread that shared one UART semaphore. rx_thread kept
+ *     that semaphore while serial_putc() busy-waited for CTS with no timeout, so
+ *     one long CTS deassertion stopped the UART-to-TCP direction and the session
+ *     could never end (original lines 36-44, 64-71, 140).
+ *  2. The accept loop never waits for a session to end. It keeps calling
+ *     accept() (with a 1 s timeout used as a heartbeat). A new client evicts the
+ *     current one, so Zigbee2MQTT's reconnect always wins over a stale session.
+ *     The old loop waited for tx_exit && rx_exit without a bound (original
+ *     lines 226-233), so unaccepted connections piled up in lwIP's accept queue
+ *     and used up the 8 netconns that the maintenance task's socket() also needs.
+ *  3. No start-up race on exit flags. The old code set tx_exit = 0 after
+ *     creating tx_thread (original lines 210-224). A thread that exited before
+ *     that store left tx_exit at 0 forever.
+ *  4. Client sockets get TCP keepalive, TCP_NODELAY and a send timeout, so a
+ *     half-open client is detected in about 20 s instead of never.
+ *  5. UART writes are bounded. If CTS holds the transmitter for 2 s, the chunk is
+ *     dropped (ASH retransmits) and the radio may get an nRST pulse.
+ *  6. Radio-silence detection: if the host sends an ASH DATA or RST frame and
+ *     the radio sends nothing for 10 s, the bridge pulses ZS3L nRST (PA28) with
+ *     the boot strap (PB4) high, which restarts the EmberZNet application. It is
+ *     rate-limited to one pulse per 10 minutes and can be disabled with
+ *     -DG01PRO_RADIO_AUTORESET=0.
+ *  7. A health task owns the hardware watchdog (30 s). It refreshes it only while
+ *     the accept loop, the active session and the maintenance task (if
+ *     registered) report progress, and while Wi-Fi has an address. Otherwise
+ *     it records the cause in BKUP_REG5 and stops refreshing, so the SoC resets.
+ *
+ * Behaviour deliberately kept: one client at a time, no UART reads while no
+ * client is connected (bytes wait in the FIFO behind RTS, as before), the blue
+ * LED start-up blink and the on-while-connected indication.
+ */
+
+#include <stdint.h>
+#include "FreeRTOS.h"
+#include "task.h"
+#include <platform/platform_stdlib.h>
+#include <lwip/sockets.h>
+#include <osdep_service.h>
+#include "serial_api.h"
+#include "serial_ex_api.h"
+#include "gpio_api.h"
+#include "wdt_api.h"
+#include "wifi_conf.h"
+#include "lwip_netconf.h"
+#include "lwip/dhcp.h"
+#include "ameba_soc.h"
+#include "g01pro-health.h"
+
+#define SERVER_PORT     80
+#define LISTEN_QLEN     2
+
+#define UART_TX         _PA_18  /* UART0 TX  */
+#define UART_RX         _PA_19  /* UART0 RX  */
+#define UART_RTS        _PA_16  /* UART0 RTS */
+#define UART_CTS        _PA_17  /* UART0 CTS */
+#define LED_BLUE        _PB_22  /* Blue LED  */
+#define ZIGBEE_RESET    _PA_28  /* ZS3L nRST, same pin as g01pro_enter_gecko() */
+#define ZIGBEE_BOOT     _PB_4   /* ZS3L boot strap, high = start the application */
+
+/* Watchdog and liveness limits. */
+#define G01PRO_WDT_TIMEOUT_MS          30000
+#define G01PRO_HEALTH_PERIOD_MS        1000
+#define G01PRO_HEALTH_START_DELAY_MS   30000
+#define G01PRO_ACCEPT_POLL_MS          1000
+#define G01PRO_ACCEPT_STALE_MS         15000
+#define G01PRO_SESSION_STALE_MS        10000
+#define G01PRO_MAINTENANCE_STALE_MS    300000
+#define G01PRO_WIFI_DOWN_MS            300000   /* after Wi-Fi was up once this boot */
+#define G01PRO_WIFI_NEVER_UP_MS        1800000  /* leaves time for console provisioning */
+
+/* Session limits. */
+/* Longer than one bounded send (3 s) plus one UART stall (2 s). */
+#define G01PRO_EVICT_WAIT_MS           10000
+#define G01PRO_SEND_TIMEOUT_MS         3000
+#define G01PRO_UART_TX_STALL_MS        2000
+#define G01PRO_RADIO_SILENT_MS         10000
+#define G01PRO_RADIO_RESET_MIN_GAP_MS  600000
+#define G01PRO_RADIO_RESET_PULSE_MS    50
+#define G01PRO_KEEPIDLE_S              10
+#define G01PRO_KEEPINTVL_S             3
+#define G01PRO_KEEPCNT                 3
+#define G01PRO_BUF                     1024
+
+#ifndef G01PRO_RADIO_AUTORESET
+#define G01PRO_RADIO_AUTORESET 1
+#endif
+
+/*
+ * 1: starve the hardware watchdog when a liveness check fails.
+ * 0: canary mode. The watchdog is not started; the failing cause is only
+ *    reported (X-G01Pro-Reset: live=N) so the checks can be validated first.
+ */
+#ifndef G01PRO_WATCHDOG_ENFORCE
+#define G01PRO_WATCHDOG_ENFORCE 1
+#endif
+
+/* BKUP_REG5 is unused elsewhere in this SDK (REG2 is CPFT, REG6 is KM0 start-up). */
+#define G01PRO_BKUP_CAUSE_REG  BKUP_REG5
+#define G01PRO_BKUP_MAGIC      0x47500000u
+
+extern struct netif xnetif[NET_IF_NUM];  /* defined in lwip_netconf.c, no header extern */
+
+static serial_t sobj;
+static gpio_t led_blue;
+
+static volatile TickType_t beat_tick[G01PRO_BEAT_COUNT];
+static volatile TickType_t busy_until[G01PRO_BEAT_COUNT];
+static volatile unsigned char beat_registered[G01PRO_BEAT_COUNT];
+static volatile g01pro_bridge_stats_t stats;
+
+static volatile int session_active;
+static volatile int session_evict;
+static volatile int evict_timed_out;
+
+static TickType_t last_radio_reset;
+static int radio_reset_issued;
+
+/* Owned by the single session task. */
+static unsigned char net_buf[G01PRO_BUF];
+static unsigned char uart_buf[G01PRO_BUF];
+static unsigned int uart_len;
+static int radio_unanswered;
+static TickType_t radio_unanswered_since;
+static int ash_at_frame_start;
+static int ash_escaped;
+
+/* ------------------------------------------------------------------ health */
+
+static int g01pro_older_than(TickType_t since, unsigned int ms)
+{
+    return (TickType_t)(xTaskGetTickCount() - since) > pdMS_TO_TICKS(ms);
+}
+
+void g01pro_health_register(int beat)
+{
+    if (beat >= 0 && beat < G01PRO_BEAT_COUNT) {
+        beat_tick[beat] = xTaskGetTickCount();
+        busy_until[beat] = beat_tick[beat];
+        beat_registered[beat] = 1;
+    }
+}
+
+void g01pro_health_unregister(int beat)
+{
+    if (beat >= 0 && beat < G01PRO_BEAT_COUNT) {
+        beat_registered[beat] = 0;
+    }
+}
+
+void g01pro_health_beat(int beat)
+{
+    if (beat >= 0 && beat < G01PRO_BEAT_COUNT) {
+        beat_tick[beat] = xTaskGetTickCount();
+    }
+}
+
+void g01pro_health_busy(int beat, unsigned int ms)
+{
+    if (beat >= 0 && beat < G01PRO_BEAT_COUNT) {
+        beat_tick[beat] = xTaskGetTickCount();
+        busy_until[beat] = beat_tick[beat] + pdMS_TO_TICKS(ms);
+    }
+}
+
+const volatile g01pro_bridge_stats_t *g01pro_bridge_stats(void)
+{
+    return &stats;
+}
+
+static int g01pro_beat_stale(int beat, unsigned int limit_ms)
+{
+    if (!beat_registered[beat]) {
+        return 0;
+    }
+    if ((int32_t)(busy_until[beat] - xTaskGetTickCount()) > 0) {
+        return 0;
+    }
+    return g01pro_older_than(beat_tick[beat], limit_ms);
+}
+
+/*
+ * r12 canary hung at "Initializing WIFI ...": its first health pass called
+ * wifi_is_connected_to_ap() while the Wi-Fi driver's adapter pointer was still
+ * NULL (rltk_wlan_is_connected_to_ap then dereferences an uninitialised
+ * register). Until DHCP has supplied an address once, only lwIP state is read;
+ * a lease proves the driver is up, so the driver call is safe afterwards.
+ */
+static int g01pro_wifi_has_address(int driver_up)
+{
+    /* Excludes the SDK's static 192.168.1.80 fallback after a DHCP timeout. */
+    if (dhcp_supplied_address(&xnetif[0]) == 0) {
+        return 0;
+    }
+    return !driver_up || wifi_is_connected_to_ap() == RTW_SUCCESS;
+}
+
+static void g01pro_health_task(void *param)
+{
+    (void)param;
+    TickType_t wifi_ok_tick;
+    int wifi_seen_up = 0;
+    unsigned int failed = G01PRO_CAUSE_NONE;
+    unsigned int reported = G01PRO_CAUSE_NONE;
+
+    /*
+     * Stay idle through the button rollback window, the bridge's 5 s start-up
+     * blink and Wi-Fi start-up (r11's maintenance task waits 16 s the same way).
+     */
+    vTaskDelay(pdMS_TO_TICKS(G01PRO_HEALTH_START_DELAY_MS));
+    wifi_ok_tick = xTaskGetTickCount();
+    printf("\n[G01Pro] Health checks started\n");
+
+#if G01PRO_WATCHDOG_ENFORCE
+    watchdog_init(G01PRO_WDT_TIMEOUT_MS);
+    watchdog_start();
+#endif
+
+    for (;;) {
+        unsigned int cause = G01PRO_CAUSE_NONE;
+
+        if (g01pro_wifi_has_address(wifi_seen_up)) {
+            wifi_ok_tick = xTaskGetTickCount();
+            wifi_seen_up = 1;
+        } else if (g01pro_older_than(wifi_ok_tick,
+                                     wifi_seen_up ? G01PRO_WIFI_DOWN_MS : G01PRO_WIFI_NEVER_UP_MS)) {
+            cause = G01PRO_CAUSE_WIFI_DOWN;
+        }
+        if (g01pro_beat_stale(G01PRO_BEAT_ACCEPT, G01PRO_ACCEPT_STALE_MS)) {
+            cause = G01PRO_CAUSE_ACCEPT_STALL;
+        }
+        if (session_active && g01pro_beat_stale(G01PRO_BEAT_SESSION, G01PRO_SESSION_STALE_MS)) {
+            cause = G01PRO_CAUSE_SESSION_STALL;
+        }
+        if (g01pro_beat_stale(G01PRO_BEAT_MAINTENANCE, G01PRO_MAINTENANCE_STALE_MS)) {
+            cause = G01PRO_CAUSE_MAINTENANCE_STALL;
+        }
+        if (evict_timed_out) {
+            cause = G01PRO_CAUSE_EVICT_TIMEOUT;
+        }
+
+        stats.liveness_cause = cause;
+        if (cause != reported) {
+            /* Console trace of every liveness change, in canary mode too. */
+            printf("\n[G01Pro] Liveness cause %d\n", (int)cause);
+            reported = cause;
+        }
+#if G01PRO_WATCHDOG_ENFORCE
+        if (failed == G01PRO_CAUSE_NONE && cause == G01PRO_CAUSE_NONE) {
+            watchdog_refresh();
+        } else if (failed == G01PRO_CAUSE_NONE) {
+            /* Latch: never refresh again. The watchdog resets the SoC. */
+            failed = cause;
+            BKUP_Write(G01PRO_BKUP_CAUSE_REG, G01PRO_BKUP_MAGIC | (cause & 0xFF));
+            printf("\n[G01Pro] Liveness check failed (cause %d), waiting for watchdog reset\n",
+                   (int)cause);
+        }
+#else
+        (void)failed;
+#endif
+        vTaskDelay(pdMS_TO_TICKS(G01PRO_HEALTH_PERIOD_MS));
+    }
+}
+
+/* ------------------------------------------------------------------- radio */
+
+static void g01pro_radio_pulse_reset(void)
+{
+    gpio_t reset, boot;
+    gpio_init(&boot, ZIGBEE_BOOT);
+    gpio_write(&boot, 1);
+    gpio_dir(&boot, PIN_OUTPUT);
+    gpio_init(&reset, ZIGBEE_RESET);
+    gpio_write(&reset, 1);
+    gpio_dir(&reset, PIN_OUTPUT);
+
+    gpio_write(&reset, 0);
+    vTaskDelay(pdMS_TO_TICKS(G01PRO_RADIO_RESET_PULSE_MS));
+    gpio_write(&reset, 1);
+
+    last_radio_reset = xTaskGetTickCount();
+    radio_reset_issued = 1;
+    stats.radio_resets++;
+    printf("\n[G01Pro] Radio nRST pulsed\n");
+}
+
+static void g01pro_radio_recover(void)
+{
+#if G01PRO_RADIO_AUTORESET
+    if (!radio_reset_issued || g01pro_older_than(last_radio_reset, G01PRO_RADIO_RESET_MIN_GAP_MS)) {
+        g01pro_radio_pulse_reset();
+    }
+#endif
+    radio_unanswered = 0;
+}
+
+/*
+ * Arm the silence detector when the host starts an ASH frame that the NCP must
+ * answer: DATA (control bit 7 clear) or RST (0xC0). ACK and NAK frames get no
+ * answer, so they must not arm it. Gecko menu text and XMODEM blocks contain no
+ * ASH flags in normal use, and the bootloader answers them anyway.
+ */
+static void g01pro_ash_scan_host(const unsigned char *data, int len)
+{
+    for (int i = 0; i < len; i++) {
+        unsigned char b = data[i];
+        if (b == 0x7E || b == 0x1A) {          /* flag or cancel */
+            ash_at_frame_start = 1;
+            ash_escaped = 0;
+            continue;
+        }
+        if (b == 0x11 || b == 0x13 || b == 0x18) {  /* XON, XOFF, substitute */
+            continue;
+        }
+        if (b == 0x7D) {
+            ash_escaped = 1;
+            continue;
+        }
+        if (ash_escaped) {
+            b ^= 0x20;
+            ash_escaped = 0;
+        }
+        if (ash_at_frame_start) {
+            ash_at_frame_start = 0;
+            if (((b & 0x80) == 0 || b == 0xC0) && !radio_unanswered) {
+                radio_unanswered = 1;
+                radio_unanswered_since = xTaskGetTickCount();
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------- uart */
+
+static void g01pro_uart_pump_rx(void)
+{
+    unsigned int before = uart_len;
+    while (uart_len < sizeof(uart_buf) && serial_readable(&sobj)) {
+        uart_buf[uart_len++] = (unsigned char)serial_getc(&sobj);
+    }
+    if (uart_len != before) {
+        radio_unanswered = 0;
+    }
+}
+
+static int g01pro_socket_error(int fd)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    return err;
+}
+
+/* SO_SNDTIMEO bounds each send(); any failure or timeout ends the session. */
+static int g01pro_send_all(int fd, const unsigned char *data, unsigned int len)
+{
+    unsigned int sent = 0;
+    while (sent < len) {
+        int n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) {
+            stats.send_failures++;
+            return -1;
+        }
+        sent += (unsigned int)n;
+        g01pro_health_beat(G01PRO_BEAT_SESSION);
+    }
+    return 0;
+}
+
+static int g01pro_flush_uart_to_tcp(int fd)
+{
+    if (!uart_len) {
+        return 0;
+    }
+    if (g01pro_send_all(fd, uart_buf, uart_len) < 0) {
+        return -1;
+    }
+    uart_len = 0;
+    return 0;
+}
+
+/*
+ * Write host bytes to the radio. While CTS holds the transmitter, keep reading
+ * the radio's output so its own transmit path never blocks on ours.
+ * Returns 0 when all bytes were written, -1 after a CTS stall, -2 if the client
+ * failed while flushing radio output.
+ */
+static int g01pro_uart_write_bounded(int fd, const unsigned char *data, int len)
+{
+    int i = 0;
+    int waiting = 0;
+    TickType_t waiting_since = 0;
+
+    while (i < len) {
+        if (serial_writable(&sobj)) {
+            serial_putc(&sobj, data[i++]);
+            waiting = 0;
+            continue;
+        }
+        if (!waiting) {
+            waiting = 1;
+            waiting_since = xTaskGetTickCount();
+        } else if (g01pro_older_than(waiting_since, G01PRO_UART_TX_STALL_MS)) {
+            stats.uart_tx_stalls++;
+            return -1;
+        }
+        g01pro_uart_pump_rx();
+        if (g01pro_flush_uart_to_tcp(fd) < 0) {
+            return -2;
+        }
+        g01pro_health_beat(G01PRO_BEAT_SESSION);
+        vTaskDelay(1);
+    }
+    return 0;
+}
+
+/* ----------------------------------------------------------------- session */
+
+static void g01pro_session_task(void *param)
+{
+    int fd = (int)(intptr_t)param;
+    int stall_streak = 0;
+
+    g01pro_health_register(G01PRO_BEAT_SESSION);
+    gpio_write(&led_blue, 1);
+    uart_len = 0;
+    radio_unanswered = 0;
+    ash_at_frame_start = 1;
+    ash_escaped = 0;
+    printf("\n[G01Pro] Session start\n");
+
+    for (;;) {
+        int progressed = 0;
+        g01pro_health_beat(G01PRO_BEAT_SESSION);
+        if (session_evict) {
+            break;
+        }
+
+        /* TCP -> UART */
+        int n = recv(fd, net_buf, sizeof(net_buf), MSG_DONTWAIT);
+        if (n > 0) {
+            progressed = 1;
+            g01pro_ash_scan_host(net_buf, n);
+            int written = g01pro_uart_write_bounded(fd, net_buf, n);
+            if (written == -2) {
+                break;
+            }
+            if (written == -1) {
+                if (++stall_streak >= 2) {
+                    g01pro_radio_recover();
+                    stall_streak = 0;
+                }
+            } else {
+                stall_streak = 0;
+            }
+        } else if (n == 0) {
+            break;  /* client closed */
+        } else {
+            int err = g01pro_socket_error(fd);
+            /* lwIP 2.0.2 may report 0 instead of EAGAIN for an empty non-blocking read. */
+            if (err != 0 && err != EAGAIN && err != EWOULDBLOCK) {
+                break;  /* reset, keepalive timeout, abort */
+            }
+        }
+
+        /* UART -> TCP */
+        g01pro_uart_pump_rx();
+        if (uart_len) {
+            progressed = 1;
+            if (g01pro_flush_uart_to_tcp(fd) < 0) {
+                break;
+            }
+        }
+
+        if (radio_unanswered && g01pro_older_than(radio_unanswered_since, G01PRO_RADIO_SILENT_MS)) {
+            stats.radio_silences++;
+            g01pro_radio_recover();
+        }
+
+        if (!progressed) {
+            vTaskDelay(1);
+        }
+    }
+
+    close(fd);
+    gpio_write(&led_blue, 0);
+    printf("\n[G01Pro] Session end\n");
+    g01pro_health_unregister(G01PRO_BEAT_SESSION);
+    session_evict = 0;
+    session_active = 0;
+    vTaskDelete(NULL);
+}
+
+static void g01pro_configure_client(int fd)
+{
+    int on = 1;
+    int idle = G01PRO_KEEPIDLE_S;
+    int interval = G01PRO_KEEPINTVL_S;
+    int count = G01PRO_KEEPCNT;
+    int send_timeout = G01PRO_SEND_TIMEOUT_MS;  /* LWIP_SO_SNDRCVTIMEO_NONSTANDARD: int ms */
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+}
+
+/* ------------------------------------------------------------------ accept */
+
+static int g01pro_open_listener(void)
+{
+    struct sockaddr_in server_addr;
+    int one = 1;
+    int poll_ms = G01PRO_ACCEPT_POLL_MS;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(SERVER_PORT);
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) != 0 ||
+        listen(fd, LISTEN_QLEN) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* accept() returns every second, which drives the accept heartbeat. */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &poll_ms, sizeof(poll_ms));
+    return fd;
+}
+
+static void g01pro_accept_task(void *param)
+{
+    (void)param;
+    int server_fd;
+
+    for (int i = 0; i < 10; i++) {  /* start-up blink, as before */
+        gpio_write(&led_blue, (i % 2) == 0);
+        g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    printf("\n[G01Pro] Bridge r12b listening on %d\n", SERVER_PORT);
+
+    while ((server_fd = g01pro_open_listener()) < 0) {
+        printf("\n[G01Pro] Listener setup failed, retrying\n");
+        g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    int listener_errors = 0;
+    for (;;) {
+        struct sockaddr_in client_addr;
+        socklen_t client_addr_size = sizeof(client_addr);
+
+        g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        int fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_size);
+        if (fd < 0) {
+            int err = g01pro_socket_error(server_fd);
+            /* Timeout (EWOULDBLOCK) and aborted pending connections are normal. */
+            if (err == 0 || err == EAGAIN || err == EWOULDBLOCK || err == ECONNABORTED) {
+                listener_errors = 0;
+                continue;
+            }
+            /* lwIP latches some listener errors (e.g. ERR_CLSD); reopen instead of spinning. */
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if (++listener_errors >= 5) {
+                printf("\n[G01Pro] Listener error %d, reopening\n", err);
+                close(server_fd);
+                while ((server_fd = g01pro_open_listener()) < 0) {
+                    g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                }
+                listener_errors = 0;
+            }
+            continue;
+        }
+        listener_errors = 0;
+
+        if (session_active) {
+            /* Newest client wins: ask the current session to close and wait briefly. */
+            stats.evictions++;
+            session_evict = 1;
+            TickType_t start = xTaskGetTickCount();
+            while (session_active && !g01pro_older_than(start, G01PRO_EVICT_WAIT_MS)) {
+                g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            if (session_active) {
+                /* The session task is stuck; let the health task reset the SoC. */
+                evict_timed_out = 1;
+                close(fd);
+                continue;
+            }
+        }
+
+        g01pro_configure_client(fd);
+        session_evict = 0;
+        session_active = 1;
+        stats.sessions++;
+        if (xTaskCreate(g01pro_session_task, "g01pro_sess", 1024, (void *)(intptr_t)fd,
+                        tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+            printf("\n[G01Pro] Session task create failed\n");
+            session_active = 0;
+            close(fd);
+        }
+    }
+}
+
+/* -------------------------------------------------------------------- init */
+
+void example_socket_tcp_trx_1(void)
+{
+    u32 crumb = BKUP_Read(G01PRO_BKUP_CAUSE_REG);
+    if ((crumb & 0xFFFF0000u) == G01PRO_BKUP_MAGIC) {
+        stats.last_reset_cause = crumb & 0xFF;
+    }
+    BKUP_Write(G01PRO_BKUP_CAUSE_REG, 0);
+    stats.boot_reason = BOOT_Reason();
+
+    sobj.uart_idx = 0;
+    serial_init(&sobj, UART_TX, UART_RX);
+    serial_baud(&sobj, 115200);
+    serial_format(&sobj, 8, ParityNone, 1);
+    serial_rx_fifo_level(&sobj, FifoLvHalf);
+    serial_set_flow_control(&sobj, FlowControlRTSCTS, UART_RTS, UART_CTS);  /* pins ignored */
+
+    gpio_init(&led_blue, LED_BLUE);
+    gpio_dir(&led_blue, PIN_OUTPUT);
+    gpio_mode(&led_blue, PullNone);
+
+    g01pro_health_register(G01PRO_BEAT_ACCEPT);
+    if (xTaskCreate(g01pro_accept_task, "g01pro_accept", 1024, NULL,
+                    tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+        printf("\n[G01Pro] Accept task create failed\n");
+    }
+    /* Above the bridge and TLS tasks, below lwIP (configMAX_PRIORITIES - 2). */
+    if (xTaskCreate(g01pro_health_task, "g01pro_hlth", 512, NULL,
+                    tskIDLE_PRIORITY + 5, NULL) != pdPASS) {
+        printf("\n[G01Pro] Health task create failed, watchdog not started\n");
+    }
+}

@@ -12,12 +12,19 @@ import time
 class MaintenanceServer(HTTPServer):
     def get_request(self):
         connection, peer = super().get_request()
+        # socketserver drops OSError from get_request() silently. Log every
+        # attempt so "no request" can be told apart from "connected but TLS failed"
+        # and from "connected from an unexpected address".
         try:
             if peer[0] != self.gateway:
+                print(f"Rejected TCP connection from {peer[0]} (expected {self.gateway})", flush=True)
                 raise OSError("Rejected connection from a different host")
+            print(f"TCP connection from {peer[0]}:{peer[1]}", flush=True)
             connection.settimeout(8)
             return self.tls.wrap_socket(connection, server_side=True), peer
-        except OSError:
+        except OSError as error:
+            if peer[0] == self.gateway:
+                print(f"TLS handshake with {peer[0]} failed: {error!r}", flush=True)
             connection.close()
             raise
 
@@ -54,14 +61,18 @@ class MaintenanceRequest(BaseHTTPRequestHandler):
                 ("wifi_rssi_dbm", "WiFi-RSSI"),
                 ("active_ota_slot", "OTA-Slot"),
                 ("last_ota_this_boot", "Last-OTA"),
+                ("heap_free", "Heap-Free"),
+                ("heap_min_ever", "Heap-Min"),
+                ("bridge", "Bridge"),
+                ("reset", "Reset"),
             )
         }
         if any(value is not None for value in diagnostics.values()):
-            for name in ("uptime_seconds", "wifi_rssi_dbm", "active_ota_slot"):
+            for name in ("uptime_seconds", "wifi_rssi_dbm", "active_ota_slot", "heap_free", "heap_min_ever"):
                 value = diagnostics[name]
                 is_number = value and len(value) <= 12 and value.removeprefix("-").isascii() and value.removeprefix("-").isdigit()
                 diagnostics[name] = int(value) if is_number else None
-            diagnostics["bridge"] = self.headers.get("User-Agent")
+            diagnostics["build"] = self.headers.get("User-Agent")
             print(f"Diagnostics: {json.dumps(diagnostics)}", flush=True)
         self.server.served = True
 

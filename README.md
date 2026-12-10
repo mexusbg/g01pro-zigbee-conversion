@@ -4,7 +4,7 @@ I converted a Tuya G01Pro into a local Zigbee2MQTT coordinator. The WBRG1 bridge
 
 This project covers the **WBRG1/RTL8721CSM and ZS3L/EFR32MG21A020F768IM32** board. Confirm both module markings and the UART wiring before flashing.
 
-- [Build and flash the WBRG1 bridge](bridge/README.md).
+- [Build and flash the WBRG1 bridge](bridge/README.md). An optional [r13 health build](bridge/README.md#r13-health-build-canary) adds client eviction, bounded UART writes and a liveness watchdog. It is running as a canary.
 - [Build, flash and recover the ZS3L radio](radio/README.md).
 - [Release files and upstream firmware downloads](https://github.com/mexusbg/g01pro-zigbee-conversion/releases/tag/v1.0.0).
 
