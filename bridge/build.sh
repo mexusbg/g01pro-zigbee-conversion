@@ -17,12 +17,12 @@ ota_source=component/common/example/ota_http
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-# G01PRO_BRIDGE_HEALTH=1 also builds r14: the single-task bridge with client
-# eviction, TCP keepalive, bounded UART writes, radio nRST recovery and a
-# liveness-gated hardware watchdog. r14 recognizes both the upstream bridge and
-# r11 for button rollback. Without the option the script builds r11 only.
+# G01PRO_BRIDGE_HEALTH=1 also builds r15: the single-task bridge with client
+# eviction, TCP keepalive, bounded UART writes, radio nRST recovery, a
+# liveness-gated hardware watchdog and a read-only status line on TCP 8081.
+# r15 recognizes both the upstream bridge and r11 for button rollback. Without the option the script builds r11 only.
 # G01PRO_PREVIOUS_HEALTH_OTA=<file> adds a health image that is already
-# installed on the hub (for example an r13 canary) to the rollback list.
+# installed on the hub (for example r13 or r14) to the rollback list.
 # Canary options: G01PRO_WATCHDOG_ENFORCE=0 only reports liveness faults,
 # G01PRO_RADIO_AUTORESET=0 never pulses the ZS3L reset line.
 health=${G01PRO_BRIDGE_HEALTH:-0}
@@ -73,6 +73,9 @@ build_bridge() {
                 grep -q "^#define $option 0\$" "$tcp_bridge/example_socket_tcp_trx_1.c"
             fi
         done
+        # The status line reports the release as build=G01Pro-rNN.
+        sed -i "s/^#define G01PRO_BRIDGE_RELEASE 0\$/#define G01PRO_BRIDGE_RELEASE $release/" "$tcp_bridge/example_socket_tcp_trx_1.c"
+        grep -q "^#define G01PRO_BRIDGE_RELEASE $release\$" "$tcp_bridge/example_socket_tcp_trx_1.c"
         install -m 0644 "$helpers/g01pro-health.h" "$tcp_bridge/g01pro-health.h"
         install -m 0644 "$helpers/g01pro-health.h" "$ota/g01pro-health.h"
     fi
@@ -89,7 +92,7 @@ build_bridge() {
         return 1
     fi
     if (( release >= 13 )); then
-        local symbols=(g01pro_health_task g01pro_session_task dhcp_supplied_address) symbol
+        local symbols=(g01pro_health_task g01pro_session_task g01pro_status_poll dhcp_supplied_address) symbol
         if [[ ${G01PRO_WATCHDOG_ENFORCE:-1} != 0 ]]; then
             symbols+=(watchdog_init)
         fi
@@ -128,9 +131,9 @@ if [[ $health == 1 ]]; then
         installed=$(realpath -- "$G01PRO_PREVIOUS_HEALTH_OTA")
         previous+=("$installed" "$(sha256sum -- "$installed" | cut -d' ' -f1)")
     fi
-    build_bridge 14 "$here/health" "${previous[@]}"
-    install -m 0644 "$work/r14/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r14-OTA_All.bin"
-    files+=(G01Pro-WBRG1-r14-OTA_All.bin)
+    build_bridge 15 "$here/health" "${previous[@]}"
+    install -m 0644 "$work/r15/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r15-OTA_All.bin"
+    files+=(G01Pro-WBRG1-r15-OTA_All.bin)
 fi
 
 (cd "$output" && sha256sum -- "${files[@]}" > SHA256SUMS)

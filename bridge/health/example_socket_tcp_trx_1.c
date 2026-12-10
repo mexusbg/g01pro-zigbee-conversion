@@ -3,7 +3,8 @@
  * G01Pro as a canary from December 9, 2026 (G01PRO_WATCHDOG_ENFORCE=0). r14 is
  * the same source with the watchdog enforced, installed on December 10, 2026,
  * with G01PRO_RADIO_AUTORESET=0. The watchdog has not had to reset the hub yet,
- * and the radio reset is untested.
+ * and the radio reset is untested. r15 adds the status line (item 8) and leaves
+ * the bridge, the health task and the start-up path as they were in r14.
  *
  * Drop-in replacement for
  *   component/common/example/socket_tcp_trx/example_socket_tcp_trx_1.c
@@ -38,6 +39,11 @@
  *     the accept loop, the active session and the maintenance task (if
  *     registered) report progress, and while Wi-Fi has an address. Otherwise
  *     it records the cause in BKUP_REG5 and stops refreshing, so the SoC resets.
+ *  8. TCP 8081 answers every connection with one read-only status line (build,
+ *     uptime, free heap, session and fault counters, reset and liveness causes)
+ *     and closes. It needs no key, so Home Assistant can poll it. The accept
+ *     loop serves it between its one-second waits on port 80; there is no extra
+ *     task. If the status listener cannot be opened, the bridge runs without it.
  *
  * Behaviour deliberately kept: one client at a time, no UART reads while no
  * client is connected (bytes wait in the FIFO behind RTS, as before), the blue
@@ -45,6 +51,7 @@
  */
 
 #include <stdint.h>
+#include <limits.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include <platform/platform_stdlib.h>
@@ -61,6 +68,7 @@
 #include "g01pro-health.h"
 
 #define SERVER_PORT     80
+#define STATUS_PORT     8081
 #define LISTEN_QLEN     2
 
 #define UART_TX         _PA_18  /* UART0 TX  */
@@ -95,6 +103,16 @@
 #define G01PRO_KEEPCNT                 3
 #define G01PRO_BUF                     1024
 
+/* Status line limits. */
+#define G01PRO_STATUS_POLL_MS          10     /* wait for a status client, once per accept pass */
+#define G01PRO_STATUS_SEND_TIMEOUT_MS  250    /* close() gives up at the next TCP timer tick */
+#define G01PRO_STATUS_BUDGET_MS        250    /* stop serving status clients after this, per pass */
+#define G01PRO_STATUS_MAX_PER_PASS     8      /* more than lwIP queues for one listener (6) */
+#define G01PRO_STATUS_ERROR_LIMIT      5      /* failed passes before the listener is reopened */
+#define G01PRO_STATUS_RETRY_PASSES     30     /* accept passes between attempts to open it */
+#define G01PRO_STATUS_DRAIN_READS      4
+#define G01PRO_STATUS_LINE             320    /* the longest possible line is 268 bytes */
+
 #ifndef G01PRO_RADIO_AUTORESET
 #define G01PRO_RADIO_AUTORESET 1
 #endif
@@ -106,6 +124,24 @@
  */
 #ifndef G01PRO_WATCHDOG_ENFORCE
 #define G01PRO_WATCHDOG_ENFORCE 1
+#endif
+
+/*
+ * Release number in the status line (build=G01Pro-rNN). build.sh sets it from
+ * G01PRO_MAINTENANCE_RELEASE, the number that the maintenance identity string
+ * G01Pro-maintenance-rNN also uses. 0 means the build did not set it.
+ */
+#ifndef G01PRO_BRIDGE_RELEASE
+#define G01PRO_BRIDGE_RELEASE 0
+#endif
+
+#define G01PRO_STRINGIFY_VALUE(value)  #value
+#define G01PRO_STRINGIFY(value)        G01PRO_STRINGIFY_VALUE(value)
+
+#if G01PRO_WATCHDOG_ENFORCE
+#define G01PRO_WATCHDOG_MODE "enforced"
+#else
+#define G01PRO_WATCHDOG_MODE "report"
 #endif
 
 /* BKUP_REG5 is unused elsewhere in this SDK (REG2 is CPFT, REG6 is KM0 start-up). */
@@ -137,6 +173,15 @@ static int radio_unanswered;
 static TickType_t radio_unanswered_since;
 static int ash_at_frame_start;
 static int ash_escaped;
+
+/* Owned by the accept task (status line). */
+static int status_fd = -1;
+static int status_retry_passes;
+static int status_errors;
+static int status_setup_reported;
+static char status_line[G01PRO_STATUS_LINE];
+static TickType_t uptime_previous_tick;
+static uint64_t uptime_ticks;
 
 /* ------------------------------------------------------------------ health */
 
@@ -520,6 +565,169 @@ static void g01pro_configure_client(int fd)
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
 }
 
+/* ------------------------------------------------------------------ status */
+
+/*
+ * One-line status on TCP 8081, served from the accept loop. Each pass of that
+ * loop waits a few milliseconds for a status client, answers the ones that are
+ * queued, and goes back to the bridge listener. Nothing here calls the Wi-Fi
+ * driver or changes bridge state, and every step is bounded, so a status client
+ * can neither stall the accept heartbeat nor disturb a session.
+ */
+
+static int g01pro_status_int(unsigned long long value)
+{
+    return value > INT_MAX ? INT_MAX : (int)value;
+}
+
+/* Sampled on every accept pass, so a wrap of the 32-bit tick count is never missed. */
+static void g01pro_status_sample_uptime(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    uptime_ticks += (TickType_t)(now - uptime_previous_tick);
+    uptime_previous_tick = now;
+}
+
+/* Same steps as g01pro_open_listener(), which is left exactly as r14 has it. */
+static int g01pro_open_status_listener(void)
+{
+    struct sockaddr_in server_addr;
+    int one = 1;
+    int poll_ms = G01PRO_STATUS_POLL_MS;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(STATUS_PORT);
+    server_addr.sin_addr.s_addr = INADDR_ANY;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) != 0 ||
+        listen(fd, LISTEN_QLEN) != 0) {
+        close(fd);
+        return -1;
+    }
+    /*
+     * A short accept() timeout instead of O_NONBLOCK: it is the mechanism the
+     * bridge listener already uses, and it reports listener errors per socket.
+     * Without the timeout accept() would wait forever and stall the accept
+     * loop, so a listener that cannot take it is not used.
+     */
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &poll_ms, sizeof(poll_ms)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Write the line, discard what the client sent, close. Never waits for the client. */
+static void g01pro_status_answer(int fd)
+{
+    int send_timeout = G01PRO_STATUS_SEND_TIMEOUT_MS;
+    int len;
+
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+
+    /*
+     * Realtek's formatter handles %d and %s only and reads every argument as an
+     * int, so each value is converted first. It also writes its terminator one
+     * byte past the size it is given, hence the "- 1".
+     */
+    len = snprintf(status_line, sizeof(status_line) - 1,
+                   "build=G01Pro-r" G01PRO_STRINGIFY(G01PRO_BRIDGE_RELEASE)
+                   " uptime_s=%d heap_free=%d session=%d sessions=%d evictions=%d"
+                   " uart_stalls=%d silences=%d radio_resets=%d send_failures=%d"
+                   " cause=%d boot=%d live=%d watchdog=" G01PRO_WATCHDOG_MODE "\n",
+                   g01pro_status_int(uptime_ticks / configTICK_RATE_HZ),
+                   g01pro_status_int(xPortGetFreeHeapSize()),
+                   session_active ? 1 : 0,
+                   g01pro_status_int(stats.sessions),
+                   g01pro_status_int(stats.evictions),
+                   g01pro_status_int(stats.uart_tx_stalls),
+                   g01pro_status_int(stats.radio_silences),
+                   g01pro_status_int(stats.radio_resets),
+                   g01pro_status_int(stats.send_failures),
+                   g01pro_status_int(stats.last_reset_cause),
+                   g01pro_status_int(stats.boot_reason),
+                   g01pro_status_int(stats.liveness_cause));
+    /* A line that filled the buffer was cut short, so it is not sent. */
+    if (len > 0 && len < (int)sizeof(status_line) - 1) {
+        /* The send buffer of a new connection is empty, so this cannot wait. */
+        send(fd, status_line, len, MSG_DONTWAIT);
+    }
+    /*
+     * Read and drop a request that is already here (an HTTP GET, a probe
+     * payload). lwIP answers a close with unread data by a reset, which could
+     * reach the client before it has read the line.
+     */
+    for (int i = 0; i < G01PRO_STATUS_DRAIN_READS; i++) {
+        if (recv(fd, status_line, sizeof(status_line), MSG_DONTWAIT) <= 0) {
+            break;
+        }
+    }
+    close(fd);
+}
+
+/* Kept out of line so the accept task's own code and stack frame stay as in r14. */
+static __attribute__((noinline)) void g01pro_status_poll(void)
+{
+    TickType_t start = xTaskGetTickCount();
+
+    g01pro_status_sample_uptime();
+
+    if (status_fd < 0) {
+        if (status_retry_passes > 0) {
+            status_retry_passes--;
+            return;
+        }
+        status_fd = g01pro_open_status_listener();
+        if (status_fd < 0) {
+            if (!status_setup_reported) {
+                printf("\n[G01Pro] Status listener setup failed, bridge runs without it\n");
+                status_setup_reported = 1;
+            }
+            status_retry_passes = G01PRO_STATUS_RETRY_PASSES;
+            return;
+        }
+        printf("\n[G01Pro] Status r%d listening on %d\n", G01PRO_BRIDGE_RELEASE, STATUS_PORT);
+    }
+
+    for (int served = 0; served < G01PRO_STATUS_MAX_PER_PASS; served++) {
+        int fd = accept(status_fd, NULL, NULL);
+        if (fd < 0) {
+            /*
+             * Read here and not through g01pro_socket_error(): with a third
+             * caller the compiler stops inlining that helper, which would change
+             * the machine code of the session task. This keeps it as in r14.
+             */
+            int err = 0;
+            socklen_t err_len = sizeof(err);
+            getsockopt(status_fd, SOL_SOCKET, SO_ERROR, &err, &err_len);
+            if (err == ECONNABORTED) {
+                continue;  /* lwIP dropped a queued client; look at the next one */
+            }
+            if (err == 0 || err == EAGAIN || err == EWOULDBLOCK) {
+                status_errors = 0;  /* nobody is waiting */
+            } else if (++status_errors >= G01PRO_STATUS_ERROR_LIMIT) {
+                /* The listener is broken. Drop it and open a new one later. */
+                printf("\n[G01Pro] Status listener error %d, reopening\n", err);
+                close(status_fd);
+                status_fd = -1;
+                status_errors = 0;
+                status_retry_passes = G01PRO_STATUS_RETRY_PASSES;
+            }
+            return;
+        }
+        status_errors = 0;
+        g01pro_status_answer(fd);
+        g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        if (g01pro_older_than(start, G01PRO_STATUS_BUDGET_MS)) {
+            return;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ accept */
 
 static int g01pro_open_listener(void)
@@ -569,6 +777,9 @@ static void g01pro_accept_task(void *param)
         struct sockaddr_in client_addr;
         socklen_t client_addr_size = sizeof(client_addr);
 
+        g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        /* Bounded: about 10 ms when no status client is waiting. */
+        g01pro_status_poll();
         g01pro_health_beat(G01PRO_BEAT_ACCEPT);
         int fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_size);
         if (fd < 0) {
