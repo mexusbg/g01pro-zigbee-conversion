@@ -14,22 +14,22 @@ bash bridge/build.sh ~/ambd_sdk_GW018-DM out/bridge out/maintenance.pem 192.0.2.
 
 Replace `192.0.2.10` with the maintenance server's reachable IPv4 address. Keep the certificate and matching private key so the hub continues to trust later updates. The builder checks out `f144bf1b19dc869730ef09fc2515760245a26a97` for both builds, verifies the OTA wrapper, and checks that the two bootloader images match the upstream build.
 
-### r13 health build (canary)
+### r14 health build
 
-r13 replaces the two-thread TCP bridge with one session task. A new client evicts a stale one, client sockets get TCP keepalive and a send timeout, and UART writes give up after 2 seconds of CTS stall. If the radio stays silent after host traffic, the bridge pulses the ZS3L reset line. A health task feeds the hardware watchdog only while the bridge, the maintenance task and Wi-Fi make progress. The sources are in [health/](health/).
+r14 replaces the two-thread TCP bridge with one session task. A new client evicts a stale one, client sockets get TCP keepalive and a send timeout, and UART writes give up after 2 seconds of CTS stall. If the radio stays silent after host traffic, the bridge pulses the ZS3L reset line. A health task feeds the hardware watchdog only while the bridge, the maintenance task and Wi-Fi make progress. The sources are in [health/](health/).
 
 ```bash
-G01PRO_BRIDGE_HEALTH=1 G01PRO_WATCHDOG_ENFORCE=0 G01PRO_RADIO_AUTORESET=0 \
+G01PRO_BRIDGE_HEALTH=1 G01PRO_RADIO_AUTORESET=0 \
   bash bridge/build.sh ~/ambd_sdk_GW018-DM out/bridge out/maintenance.pem 192.0.2.10
 ```
 
-This builds r11 and also `G01Pro-WBRG1-r13-OTA_All.bin`. r13 recognizes both the upstream bridge and that r11 build for button rollback. So update to r11 first, then OTA r13, and r11 stays in the other slot.
+This builds r11 and also `G01Pro-WBRG1-r14-OTA_All.bin`. r14 recognizes both the upstream bridge and that r11 build for button rollback. So update to r11 first, then OTA r14, and r11 stays in the other slot. If the hub already runs a health build, such as an r13 canary, also set `G01PRO_PREVIOUS_HEALTH_OTA` to the exact image you installed, so r14 recognizes it for rollback too.
 
-- `G01PRO_WATCHDOG_ENFORCE=0` is canary mode. The watchdog never resets the hub. A failed check only shows as `live=N` in the probe, where N is the check that would have reset it.
-- `G01PRO_RADIO_AUTORESET=0` never pulses the radio's reset line.
-- Leave out either option to enable that recovery. Neither recovery has been tested on hardware yet.
+- The watchdog is enforced unless you turn it off. The health task starts a 30-second hardware watchdog 30 seconds after boot. It stops feeding it when the accept loop is silent for 15 seconds, an active session for 10 seconds, or the maintenance task for 5 minutes, or when Wi-Fi has had no address for 5 minutes (30 minutes if it never came up in that boot). The hub then resets, and the next probe names the check as `cause=N`.
+- `G01PRO_WATCHDOG_ENFORCE=0` is canary mode. The watchdog never resets the hub. A failed check only shows as `live=N` in the probe, and only while it is failing.
+- `G01PRO_RADIO_AUTORESET=0` never pulses the radio's reset line. Leave it out to enable that recovery, which has not been tested on hardware.
 
-r13 ran on the test G01Pro in canary mode from December 9, 2026. After 4 h 51 min it had one Zigbee2MQTT session and every fault counter at 0. The build used both canary options.
+The same sources ran on the test G01Pro as r13 in canary mode from December 9, 2026 for about 28 hours. No liveness check was failing in any probe, and the bridge took a new Zigbee2MQTT session by itself after two router reboots and one dropped connection. Since December 10, 2026 the hub runs them as r14 with the watchdog enforced and radio auto-reset off. After that update it stayed up past the first watchdog period with every fault counter at 0. The watchdog has not had to reset the hub yet. Those hub images were built from these sources with a private build script. The images this script produces are build-tested only.
 
 The probe also reports free heap and the bridge counters, which `serve-maintenance.py` prints in its `Diagnostics:` line:
 
@@ -41,7 +41,8 @@ The probe also reports free heap and the bridge counters, which `serve-maintenan
 | `silences` | Times the radio stayed silent for 10 seconds after host traffic |
 | `radio_resets` | ZS3L reset pulses sent |
 | `send_failures` | Failed TCP sends to the client |
-| `live` | 0 while healthy, otherwise the liveness check that failed |
+| `live` | 0 while healthy, otherwise the liveness check that is failing now |
+| `cause` | The check that made the watchdog reset the hub before this boot, 0 if none |
 
 ## First flash over UART
 
@@ -66,7 +67,7 @@ python3 bridge/serve-maintenance.py probe --bind 192.0.2.10 --gateway 192.0.2.20
   --cert out/maintenance.pem --key out/maintenance.key
 ```
 
-Use `ota` in place of `probe` and add `--image out/bridge/G01Pro-WBRG1-r11-OTA_All.bin --sha256 <digest>` to serve an update (or the `r13` image after r11 is installed). After it reboots, run `probe` again to verify the running build. Use `gecko` to request the radio's bootloader through its hardware pins, with Zigbee2MQTT stopped. See the [radio guide](../radio/README.md).
+Use `ota` in place of `probe` and add `--image out/bridge/G01Pro-WBRG1-r11-OTA_All.bin --sha256 <digest>` to serve an update (or the `r14` image after r11 is installed). After it reboots, run `probe` again to verify the running build. Use `gecko` to request the radio's bootloader through its hardware pins, with Zigbee2MQTT stopped. See the [radio guide](../radio/README.md).
 
 ### Physical recovery and update
 

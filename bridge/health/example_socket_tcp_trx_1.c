@@ -1,7 +1,9 @@
 /*
- * G01Pro Wi-Fi-to-UART bridge, r13 (the fixed r12). Running on a G01Pro as a
- * canary since December 9, 2026, built with G01PRO_WATCHDOG_ENFORCE=0 and
- * G01PRO_RADIO_AUTORESET=0. The enforced watchdog and radio reset are untested.
+ * G01Pro Wi-Fi-to-UART bridge, r13 and r14 (the fixed r12). r13 ran on a
+ * G01Pro as a canary from December 9, 2026 (G01PRO_WATCHDOG_ENFORCE=0). r14 is
+ * the same source with the watchdog enforced, installed on December 10, 2026,
+ * with G01PRO_RADIO_AUTORESET=0. The watchdog has not had to reset the hub yet,
+ * and the radio reset is untested.
  *
  * Drop-in replacement for
  *   component/common/example/socket_tcp_trx/example_socket_tcp_trx_1.c

@@ -17,12 +17,14 @@ ota_source=component/common/example/ota_http
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-# G01PRO_BRIDGE_HEALTH=1 also builds r13: the single-task bridge with client
+# G01PRO_BRIDGE_HEALTH=1 also builds r14: the single-task bridge with client
 # eviction, TCP keepalive, bounded UART writes, radio nRST recovery and a
-# liveness-gated hardware watchdog. r13 recognizes both the upstream bridge and
+# liveness-gated hardware watchdog. r14 recognizes both the upstream bridge and
 # r11 for button rollback. Without the option the script builds r11 only.
-# Canary options for r13: G01PRO_WATCHDOG_ENFORCE=0 only reports liveness
-# faults, G01PRO_RADIO_AUTORESET=0 never pulses the ZS3L reset line.
+# G01PRO_PREVIOUS_HEALTH_OTA=<file> adds a health image that is already
+# installed on the hub (for example an r13 canary) to the rollback list.
+# Canary options: G01PRO_WATCHDOG_ENFORCE=0 only reports liveness faults,
+# G01PRO_RADIO_AUTORESET=0 never pulses the ZS3L reset line.
 health=${G01PRO_BRIDGE_HEALTH:-0}
 
 build_sdk() {
@@ -121,10 +123,14 @@ install -m 0644 "$r11_hp/OTA_All.bin" "$output/G01Pro-WBRG1-r11-OTA_All.bin"
 install -m 0644 "$base_hp/OTA_All.bin" "$output/G01Pro-WBRG1-upstream-OTA_All.bin"
 
 if [[ $health == 1 ]]; then
-    r11_sha256=$(sha256sum -- "$r11_hp/OTA_All.bin" | cut -d' ' -f1)
-    build_bridge 13 "$here/health" "$r11_hp/OTA_All.bin" "$r11_sha256"
-    install -m 0644 "$work/r13/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r13-OTA_All.bin"
-    files+=(G01Pro-WBRG1-r13-OTA_All.bin)
+    previous=("$r11_hp/OTA_All.bin" "$(sha256sum -- "$r11_hp/OTA_All.bin" | cut -d' ' -f1)")
+    if [[ -n ${G01PRO_PREVIOUS_HEALTH_OTA:-} ]]; then
+        installed=$(realpath -- "$G01PRO_PREVIOUS_HEALTH_OTA")
+        previous+=("$installed" "$(sha256sum -- "$installed" | cut -d' ' -f1)")
+    fi
+    build_bridge 14 "$here/health" "${previous[@]}"
+    install -m 0644 "$work/r14/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r14-OTA_All.bin"
+    files+=(G01Pro-WBRG1-r14-OTA_All.bin)
 fi
 
 (cd "$output" && sha256sum -- "${files[@]}" > SHA256SUMS)

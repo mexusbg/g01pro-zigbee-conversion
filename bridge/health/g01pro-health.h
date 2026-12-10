@@ -2,7 +2,7 @@
 #define G01PRO_HEALTH_H
 
 /*
- * Shared liveness API for the G01Pro bridge (r13).
+ * Shared liveness API for the G01Pro bridge (r13 and later).
  *
  * The bridge source (example_socket_tcp_trx_1.c replacement) owns the state and
  * the health task. Other modules (maintenance.h, diagnostics.h) only call the
