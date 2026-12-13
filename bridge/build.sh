@@ -17,12 +17,12 @@ ota_source=component/common/example/ota_http
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-# G01PRO_BRIDGE_HEALTH=1 also builds r15: the single-task bridge with client
+# G01PRO_BRIDGE_HEALTH=1 also builds r17: the single-task bridge with client
 # eviction, TCP keepalive, bounded UART writes, radio nRST recovery, a
 # liveness-gated hardware watchdog and a read-only status line on TCP 8081.
-# r15 recognizes both the upstream bridge and r11 for button rollback. Without the option the script builds r11 only.
+# r17 recognizes both the upstream bridge and r11 for button rollback. Without the option the script builds r11 only.
 # G01PRO_PREVIOUS_HEALTH_OTA=<file> adds a health image that is already
-# installed on the hub (for example r13 or r14) to the rollback list.
+# installed on the hub (for example r15 or r16) to the rollback list.
 # Canary options: G01PRO_WATCHDOG_ENFORCE=0 only reports liveness faults,
 # G01PRO_RADIO_AUTORESET=0 never pulses the ZS3L reset line.
 health=${G01PRO_BRIDGE_HEALTH:-0}
@@ -92,7 +92,9 @@ build_bridge() {
         return 1
     fi
     if (( release >= 13 )); then
-        local symbols=(g01pro_health_task g01pro_session_task g01pro_status_poll dhcp_supplied_address) symbol
+        local symbols=(g01pro_health_task g01pro_session_task g01pro_status_poll dhcp_supplied_address
+            g01pro_tcpip_probe_cb g01pro_rssi_task tcpip_callbackmsg_new
+            g01pro_wifi_disconnect_cb wifi_disable_powersave wifi_reg_event_handler) symbol
         if [[ ${G01PRO_WATCHDOG_ENFORCE:-1} != 0 ]]; then
             symbols+=(watchdog_init)
         fi
@@ -131,9 +133,9 @@ if [[ $health == 1 ]]; then
         installed=$(realpath -- "$G01PRO_PREVIOUS_HEALTH_OTA")
         previous+=("$installed" "$(sha256sum -- "$installed" | cut -d' ' -f1)")
     fi
-    build_bridge 15 "$here/health" "${previous[@]}"
-    install -m 0644 "$work/r15/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r15-OTA_All.bin"
-    files+=(G01Pro-WBRG1-r15-OTA_All.bin)
+    build_bridge 17 "$here/health" "${previous[@]}"
+    install -m 0644 "$work/r17/$project/project_hp/asdk/image/OTA_All.bin" "$output/G01Pro-WBRG1-r17-OTA_All.bin"
+    files+=(G01Pro-WBRG1-r17-OTA_All.bin)
 fi
 
 (cd "$output" && sha256sum -- "${files[@]}" > SHA256SUMS)

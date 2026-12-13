@@ -1,5 +1,5 @@
 /*
- * G01Pro Wi-Fi-to-UART bridge, r13 and r14 (the fixed r12). r13 ran on a
+ * G01Pro Wi-Fi-to-UART bridge, r13 to r17 (the fixed r12). r13 ran on a
  * G01Pro as a canary from December 9, 2026 (G01PRO_WATCHDOG_ENFORCE=0). r14 is
  * the same source with the watchdog enforced, installed on December 10, 2026,
  * with G01PRO_RADIO_AUTORESET=0. The watchdog has not had to reset the hub yet,
@@ -44,6 +44,26 @@
  *     and closes. It needs no key, so Home Assistant can poll it. The accept
  *     loop serves it between its one-second waits on port 80; there is no extra
  *     task. If the status listener cannot be opened, the bridge runs without it.
+ *  9. r16: a snapshot of the failure is kept across the watchdog reset. When a
+ *     liveness check fails, the health task stores, next to the cause, where the
+ *     session and accept tasks were (phase), how long ago each beat, the lwIP
+ *     core thread and the last client and radio bytes ran, whether the last
+ *     Wi-Fi check passed, the Wi-Fi signal, free heap and a few flags, in the backup
+ *     registers BKUP_REG1, 3 and 4. The next boot shows it as prev_* fields
+ *     on the status line. To tell a stuck network stack from a stuck bridge, the
+ *     health task posts a pre-allocated callback to the lwIP core thread every
+ *     second (never blocking) and records when it last ran. The status line
+ *     also gains rssi, heap_min and tcpip_ms. None of this feeds the liveness
+ *     checks: the watchdog decides exactly as in r15.
+ * 10. r17: Wi-Fi power saving off. The SDK enables legacy power save by default
+ *     (autoconf.h CONFIG_LPS, wifi_set_mib); the hub is mains-powered, and the
+ *     first r16 snapshot (December 12, 2026) showed a session that carried no
+ *     bytes for 56 s while the driver still reported the AP connected. The RSSI
+ *     task calls wifi_disable_powersave() once Wi-Fi is up and again after every
+ *     reconnect. A WIFI_EVENT_DISCONNECT handler counts drops and keeps the last
+ *     reason code; the status line gains ps_off, wifi_drops, drop_reason and
+ *     drop_up, and the snapshot two bits (a drop within 2 minutes, power saving
+ *     off). The watchdog still decides exactly as in r15.
  *
  * Behaviour deliberately kept: one client at a time, no UART reads while no
  * client is connected (bytes wait in the FIFO behind RTS, as before), the blue
@@ -64,6 +84,7 @@
 #include "wifi_conf.h"
 #include "lwip_netconf.h"
 #include "lwip/dhcp.h"
+#include "lwip/tcpip.h"
 #include "ameba_soc.h"
 #include "g01pro-health.h"
 
@@ -111,7 +132,8 @@
 #define G01PRO_STATUS_ERROR_LIMIT      5      /* failed passes before the listener is reopened */
 #define G01PRO_STATUS_RETRY_PASSES     30     /* accept passes between attempts to open it */
 #define G01PRO_STATUS_DRAIN_READS      4
-#define G01PRO_STATUS_LINE             320    /* the longest possible line is 268 bytes */
+#define G01PRO_STATUS_LINE             720    /* the longest possible line is about 600 bytes */
+#define G01PRO_RSSI_PERIOD_MS          10000  /* Wi-Fi signal sample, RSSI task */
 
 #ifndef G01PRO_RADIO_AUTORESET
 #define G01PRO_RADIO_AUTORESET 1
@@ -148,6 +170,73 @@
 #define G01PRO_BKUP_CAUSE_REG  BKUP_REG5
 #define G01PRO_BKUP_MAGIC      0x47500000u
 
+/*
+ * r16 failure snapshot. BKUP_REG5 keeps the r15 layout in its low byte (cause)
+ * and top half (magic), so r15 still reads the cause after a rollback. Bits 8-11
+ * hold the session phase, 12-14 the accept phase, and bit 15 says that the
+ * registers below were written together with it. REG1, REG3 and REG4 are
+ * documented as free for the user, and nothing in this SDK writes them: the
+ * sources write REG0, 2 and 6, and the KM0 bootloader library (prebuilt) writes
+ * REG0 and REG7 on every boot, so REG7 cannot hold anything across a reset.
+ * Ages are in 0.1 s, 10 bits each, saturating (1023 = 102.3 s or more).
+ *   REG1: uptime at the failure, s [21:0] (48 days) | free heap KiB [31:22]
+ *   REG3: session beat [9:0] | accept beat [19:10] | lwIP core thread [29:20] |
+ *         r17: Wi-Fi drop within 2 min [30] | power saving off [31]
+ *   REG4: last client bytes [9:0] | last radio bytes [19:10] |
+ *         -RSSI dBm [26:20] | flags [31:27]
+ */
+#define G01PRO_BKUP_SNAPSHOT_BIT  0x8000u
+#define G01PRO_BKUP_UPTIME_REG    BKUP_REG1
+#define G01PRO_BKUP_AGES_REG      BKUP_REG3
+#define G01PRO_BKUP_TRAFFIC_REG   BKUP_REG4
+#define G01PRO_AGES_WIFI_DROP_BIT 0x40000000u
+#define G01PRO_AGES_PS_OFF_BIT    0x80000000u
+#define G01PRO_WIFI_DROP_RECENT_MS 120000
+
+/* Flags in REG4 [31:27]. */
+#define G01PRO_FLAG_WIFI_OK        0x01u  /* the last Wi-Fi check passed */
+#define G01PRO_FLAG_SESSION        0x02u  /* a client session was active */
+#define G01PRO_FLAG_TCPIP_PENDING  0x04u  /* the lwIP probe was still queued */
+#define G01PRO_FLAG_RADIO_WAIT     0x08u  /* the host was waiting for a radio answer */
+#define G01PRO_FLAG_NO_PROBE       0x10u  /* the lwIP probe could not be set up */
+
+/* Where the session task is. Stored before each call that can wait. */
+enum {
+    G01PRO_SPHASE_LOOP = 1,
+    G01PRO_SPHASE_RECV = 2,
+    G01PRO_SPHASE_UART_WRITE = 3,
+    G01PRO_SPHASE_SEND = 4,
+    G01PRO_SPHASE_DELAY = 5,
+    G01PRO_SPHASE_CLOSE = 6,
+};
+
+/* Where the accept task is. */
+enum {
+    G01PRO_APHASE_LOOP = 1,
+    G01PRO_APHASE_STATUS = 2,
+    G01PRO_APHASE_ACCEPT = 3,
+    G01PRO_APHASE_EVICT = 4,
+    G01PRO_APHASE_START = 5,
+    G01PRO_APHASE_REOPEN = 6,
+};
+
+typedef struct {
+    int valid;
+    unsigned int uptime_s;
+    unsigned int session_phase;
+    unsigned int accept_phase;
+    unsigned int session_ds;
+    unsigned int accept_ds;
+    unsigned int tcpip_ds;
+    unsigned int net_rx_ds;
+    unsigned int uart_rx_ds;
+    unsigned int rssi_neg;
+    unsigned int heap_kib;
+    unsigned int flags;
+    unsigned int wifi_drop_recent;
+    unsigned int ps_off;
+} g01pro_snapshot_t;
+
 extern struct netif xnetif[NET_IF_NUM];  /* defined in lwip_netconf.c, no header extern */
 
 static serial_t sobj;
@@ -182,6 +271,26 @@ static int status_setup_reported;
 static char status_line[G01PRO_STATUS_LINE];
 static TickType_t uptime_previous_tick;
 static uint64_t uptime_ticks;
+
+/* r16 diagnostics. Written by their owners, read by the health and accept tasks. */
+static volatile unsigned char session_phase;
+static volatile unsigned char accept_phase;
+static volatile TickType_t net_rx_tick;      /* session: last bytes from the client */
+static volatile TickType_t uart_rx_tick;     /* session: last bytes from the radio */
+static volatile TickType_t tcpip_tick;       /* lwIP core thread: last probe run */
+static volatile int tcpip_probe_pending;
+static struct tcpip_callback_msg *tcpip_probe_msg;
+static volatile int wifi_ok_now;
+static volatile int rssi_now;                /* dBm, 0 until the first sample */
+static volatile unsigned int uptime_s_now;   /* health: seconds since boot */
+static g01pro_snapshot_t prev;               /* read once at start-up */
+
+/* r17. ps_state: 0 power saving not switched off yet, 1 off, -1 the call failed. */
+static volatile int ps_state;
+static volatile unsigned int wifi_drops;     /* WIFI_EVENT_DISCONNECT since boot */
+static volatile unsigned int wifi_drop_reason;
+static volatile unsigned int wifi_drop_up_s; /* uptime at the last drop */
+static volatile TickType_t wifi_drop_tick;
 
 /* ------------------------------------------------------------------ health */
 
@@ -253,10 +362,150 @@ static int g01pro_wifi_has_address(int driver_up)
     return !driver_up || wifi_is_connected_to_ap() == RTW_SUCCESS;
 }
 
+/* --------------------------------------------------------- r16 snapshot */
+
+/* Runs in the lwIP core thread. Proves that thread still takes messages. */
+static void g01pro_tcpip_probe_cb(void *ctx)
+{
+    (void)ctx;
+    tcpip_tick = xTaskGetTickCount();
+    tcpip_probe_pending = 0;
+}
+
+/* Never blocks: a full lwIP mailbox only skips this second's probe. */
+static void g01pro_tcpip_probe_post(void)
+{
+    if (tcpip_probe_msg == NULL || tcpip_probe_pending) {
+        return;
+    }
+    tcpip_probe_pending = 1;
+    if (tcpip_trycallback(tcpip_probe_msg) != ERR_OK) {
+        tcpip_probe_pending = 0;
+    }
+}
+
+static unsigned int g01pro_age_ds(TickType_t since)
+{
+    TickType_t age = (TickType_t)(xTaskGetTickCount() - since);
+    unsigned int ds = (unsigned int)(age / pdMS_TO_TICKS(100));
+    return ds > 1023u ? 1023u : ds;
+}
+
+static unsigned int g01pro_sat(unsigned int value, unsigned int max)
+{
+    return value > max ? max : value;
+}
+
+/* Called once, by the health task, right after a liveness check fails. */
+static void g01pro_snapshot_write(unsigned int cause)
+{
+    unsigned int flags = 0;
+    unsigned int heap_kib = (unsigned int)(xPortGetFreeHeapSize() / 1024u);
+    unsigned int rssi_neg = rssi_now < 0 ? (unsigned int)(-rssi_now) : 0;
+
+    if (wifi_ok_now) flags |= G01PRO_FLAG_WIFI_OK;
+    if (session_active) flags |= G01PRO_FLAG_SESSION;
+    if (tcpip_probe_pending) flags |= G01PRO_FLAG_TCPIP_PENDING;
+    if (radio_unanswered) flags |= G01PRO_FLAG_RADIO_WAIT;
+    if (tcpip_probe_msg == NULL) flags |= G01PRO_FLAG_NO_PROBE;
+
+    BKUP_Write(G01PRO_BKUP_UPTIME_REG,
+               g01pro_sat(uptime_s_now, 0x3FFFFFu) | (g01pro_sat(heap_kib, 1023) << 22));
+    BKUP_Write(G01PRO_BKUP_AGES_REG,
+               g01pro_age_ds(beat_tick[G01PRO_BEAT_SESSION]) |
+               (g01pro_age_ds(beat_tick[G01PRO_BEAT_ACCEPT]) << 10) |
+               (g01pro_age_ds(tcpip_tick) << 20) |
+               ((wifi_drops && !g01pro_older_than(wifi_drop_tick, G01PRO_WIFI_DROP_RECENT_MS))
+                    ? G01PRO_AGES_WIFI_DROP_BIT : 0u) |
+               (ps_state == 1 ? G01PRO_AGES_PS_OFF_BIT : 0u));
+    BKUP_Write(G01PRO_BKUP_TRAFFIC_REG,
+               g01pro_age_ds(net_rx_tick) |
+               (g01pro_age_ds(uart_rx_tick) << 10) |
+               (g01pro_sat(rssi_neg, 127) << 20) |
+               ((flags & 0x1Fu) << 27));
+    /* Last, so the snapshot bit is only set once the other registers hold it. */
+    BKUP_Write(G01PRO_BKUP_CAUSE_REG,
+               G01PRO_BKUP_MAGIC | G01PRO_BKUP_SNAPSHOT_BIT |
+               ((accept_phase & 0x7u) << 12) | ((session_phase & 0xFu) << 8) |
+               (cause & 0xFF));
+}
+
+/* Called once at start-up, before any task runs. */
+static void g01pro_snapshot_read(u32 crumb)
+{
+    u32 up, ages, traffic;
+
+    if ((crumb & 0xFFFF0000u) != G01PRO_BKUP_MAGIC || !(crumb & G01PRO_BKUP_SNAPSHOT_BIT)) {
+        return;
+    }
+    up = BKUP_Read(G01PRO_BKUP_UPTIME_REG);
+    ages = BKUP_Read(G01PRO_BKUP_AGES_REG);
+    traffic = BKUP_Read(G01PRO_BKUP_TRAFFIC_REG);
+    prev.valid = 1;
+    prev.uptime_s = up & 0x3FFFFFu;
+    prev.heap_kib = (up >> 22) & 0x3FFu;
+    prev.session_phase = (crumb >> 8) & 0xFu;
+    prev.accept_phase = (crumb >> 12) & 0x7u;
+    prev.session_ds = ages & 0x3FFu;
+    prev.accept_ds = (ages >> 10) & 0x3FFu;
+    prev.tcpip_ds = (ages >> 20) & 0x3FFu;
+    prev.wifi_drop_recent = (ages & G01PRO_AGES_WIFI_DROP_BIT) ? 1u : 0u;
+    prev.ps_off = (ages & G01PRO_AGES_PS_OFF_BIT) ? 1u : 0u;
+    prev.net_rx_ds = traffic & 0x3FFu;
+    prev.uart_rx_ds = (traffic >> 10) & 0x3FFu;
+    prev.rssi_neg = (traffic >> 20) & 0x7Fu;
+    prev.flags = (traffic >> 27) & 0x1Fu;
+}
+
+/*
+ * Wi-Fi signal for the status line and the snapshot. A task of its own, so that
+ * a Wi-Fi driver call that waits cannot hold up the health task, which must
+ * still write the snapshot before the watchdog resets the SoC.
+ */
+/*
+ * r17: runs in the SDK's Wi-Fi event worker. Only stores numbers. The SDK passes
+ * the peer MAC followed by the 16-bit reason code, little-endian (wifi_conf.c).
+ */
+static void g01pro_wifi_disconnect_cb(char *buf, int buf_len, int flags, void *userdata)
+{
+    (void)flags;
+    (void)userdata;
+    wifi_drop_reason = (buf != NULL && buf_len >= 8)
+        ? ((unsigned int)(unsigned char)buf[6] | ((unsigned int)(unsigned char)buf[7] << 8))
+        : 0u;
+    wifi_drop_up_s = uptime_s_now;
+    wifi_drop_tick = xTaskGetTickCount();
+    wifi_drops++;
+    ps_state = 0;  /* switch power saving off again once the link is back */
+}
+
+static void g01pro_rssi_task(void *param)
+{
+    (void)param;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(G01PRO_RSSI_PERIOD_MS));
+        /* r17: idempotent; the SDK clears its handler table only on the first wifi_on(). */
+        wifi_reg_event_handler(WIFI_EVENT_DISCONNECT, g01pro_wifi_disconnect_cb, NULL);
+        /* wifi_ok_now is only set after DHCP, so the driver is up (see above). */
+        if (wifi_ok_now) {
+            int rssi = 0;
+            if (ps_state != 1) {
+                /* r17: the hub is mains-powered; legacy power save is the SDK default. */
+                ps_state = wifi_disable_powersave() == 0 ? 1 : -1;
+            }
+            if (wifi_get_rssi(&rssi) == RTW_SUCCESS && rssi < 0 && rssi > -128) {
+                rssi_now = rssi;
+            }
+        }
+    }
+}
+
 static void g01pro_health_task(void *param)
 {
     (void)param;
     TickType_t wifi_ok_tick;
+    TickType_t uptime_prev;
+    uint64_t uptime_acc = 0;
     int wifi_seen_up = 0;
     unsigned int failed = G01PRO_CAUSE_NONE;
     unsigned int reported = G01PRO_CAUSE_NONE;
@@ -267,6 +516,10 @@ static void g01pro_health_task(void *param)
      */
     vTaskDelay(pdMS_TO_TICKS(G01PRO_HEALTH_START_DELAY_MS));
     wifi_ok_tick = xTaskGetTickCount();
+    uptime_prev = 0;
+    tcpip_tick = wifi_ok_tick;
+    /* One message for the life of the task: the probe allocates nothing after this. */
+    tcpip_probe_msg = tcpip_callbackmsg_new(g01pro_tcpip_probe_cb, NULL);
     printf("\n[G01Pro] Health checks started\n");
 
 #if G01PRO_WATCHDOG_ENFORCE
@@ -276,13 +529,23 @@ static void g01pro_health_task(void *param)
 
     for (;;) {
         unsigned int cause = G01PRO_CAUSE_NONE;
+        TickType_t now = xTaskGetTickCount();
+
+        uptime_acc += (TickType_t)(now - uptime_prev);
+        uptime_prev = now;
+        uptime_s_now = (unsigned int)(uptime_acc / configTICK_RATE_HZ);
+        g01pro_tcpip_probe_post();
 
         if (g01pro_wifi_has_address(wifi_seen_up)) {
             wifi_ok_tick = xTaskGetTickCount();
+            wifi_ok_now = 1;
             wifi_seen_up = 1;
-        } else if (g01pro_older_than(wifi_ok_tick,
-                                     wifi_seen_up ? G01PRO_WIFI_DOWN_MS : G01PRO_WIFI_NEVER_UP_MS)) {
-            cause = G01PRO_CAUSE_WIFI_DOWN;
+        } else {
+            wifi_ok_now = 0;
+            if (g01pro_older_than(wifi_ok_tick,
+                                  wifi_seen_up ? G01PRO_WIFI_DOWN_MS : G01PRO_WIFI_NEVER_UP_MS)) {
+                cause = G01PRO_CAUSE_WIFI_DOWN;
+            }
         }
         if (g01pro_beat_stale(G01PRO_BEAT_ACCEPT, G01PRO_ACCEPT_STALE_MS)) {
             cause = G01PRO_CAUSE_ACCEPT_STALL;
@@ -309,7 +572,7 @@ static void g01pro_health_task(void *param)
         } else if (failed == G01PRO_CAUSE_NONE) {
             /* Latch: never refresh again. The watchdog resets the SoC. */
             failed = cause;
-            BKUP_Write(G01PRO_BKUP_CAUSE_REG, G01PRO_BKUP_MAGIC | (cause & 0xFF));
+            g01pro_snapshot_write(cause);
             printf("\n[G01Pro] Liveness check failed (cause %d), waiting for watchdog reset\n",
                    (int)cause);
         }
@@ -398,6 +661,7 @@ static void g01pro_uart_pump_rx(void)
     }
     if (uart_len != before) {
         radio_unanswered = 0;
+        uart_rx_tick = xTaskGetTickCount();
     }
 }
 
@@ -414,6 +678,7 @@ static int g01pro_send_all(int fd, const unsigned char *data, unsigned int len)
 {
     unsigned int sent = 0;
     while (sent < len) {
+        session_phase = G01PRO_SPHASE_SEND;
         int n = send(fd, data + sent, len - sent, 0);
         if (n <= 0) {
             stats.send_failures++;
@@ -467,6 +732,7 @@ static int g01pro_uart_write_bounded(int fd, const unsigned char *data, int len)
             return -2;
         }
         g01pro_health_beat(G01PRO_BEAT_SESSION);
+        session_phase = G01PRO_SPHASE_UART_WRITE;
         vTaskDelay(1);
     }
     return 0;
@@ -485,20 +751,26 @@ static void g01pro_session_task(void *param)
     radio_unanswered = 0;
     ash_at_frame_start = 1;
     ash_escaped = 0;
+    net_rx_tick = xTaskGetTickCount();
+    uart_rx_tick = net_rx_tick;
     printf("\n[G01Pro] Session start\n");
 
     for (;;) {
         int progressed = 0;
         g01pro_health_beat(G01PRO_BEAT_SESSION);
+        session_phase = G01PRO_SPHASE_LOOP;
         if (session_evict) {
             break;
         }
 
         /* TCP -> UART */
+        session_phase = G01PRO_SPHASE_RECV;
         int n = recv(fd, net_buf, sizeof(net_buf), MSG_DONTWAIT);
         if (n > 0) {
             progressed = 1;
+            net_rx_tick = xTaskGetTickCount();
             g01pro_ash_scan_host(net_buf, n);
+            session_phase = G01PRO_SPHASE_UART_WRITE;
             int written = g01pro_uart_write_bounded(fd, net_buf, n);
             if (written == -2) {
                 break;
@@ -536,10 +808,12 @@ static void g01pro_session_task(void *param)
         }
 
         if (!progressed) {
+            session_phase = G01PRO_SPHASE_DELAY;
             vTaskDelay(1);
         }
     }
 
+    session_phase = G01PRO_SPHASE_CLOSE;
     close(fd);
     gpio_write(&led_blue, 0);
     printf("\n[G01Pro] Session end\n");
@@ -638,7 +912,9 @@ static void g01pro_status_answer(int fd)
                    "build=G01Pro-r" G01PRO_STRINGIFY(G01PRO_BRIDGE_RELEASE)
                    " uptime_s=%d heap_free=%d session=%d sessions=%d evictions=%d"
                    " uart_stalls=%d silences=%d radio_resets=%d send_failures=%d"
-                   " cause=%d boot=%d live=%d watchdog=" G01PRO_WATCHDOG_MODE "\n",
+                   " cause=%d boot=%d live=%d watchdog=" G01PRO_WATCHDOG_MODE
+                   " rssi=-%d heap_min=%d tcpip_ms=%d"
+                   " ps_off=%d wifi_drops=%d drop_reason=%d drop_up=%d",
                    g01pro_status_int(uptime_ticks / configTICK_RATE_HZ),
                    g01pro_status_int(xPortGetFreeHeapSize()),
                    session_active ? 1 : 0,
@@ -650,7 +926,39 @@ static void g01pro_status_answer(int fd)
                    g01pro_status_int(stats.send_failures),
                    g01pro_status_int(stats.last_reset_cause),
                    g01pro_status_int(stats.boot_reason),
-                   g01pro_status_int(stats.liveness_cause));
+                   g01pro_status_int(stats.liveness_cause),
+                   rssi_now < 0 ? -rssi_now : 0,
+                   g01pro_status_int(xPortGetMinimumEverFreeHeapSize()),
+                   g01pro_status_int(g01pro_age_ds(tcpip_tick) * 100u),
+                   (int)ps_state,
+                   g01pro_status_int(wifi_drops),
+                   (int)wifi_drop_reason,
+                   g01pro_status_int(wifi_drop_up_s));
+    /*
+     * The snapshot of the failure before this boot (r16 item 9). Ages are in
+     * milliseconds, rounded down to 100 ms; 102300 means 102.3 s or more.
+     */
+    if (len > 0 && len < (int)sizeof(status_line) - 1) {
+        int room = (int)sizeof(status_line) - 1 - len;
+        int more;
+        if (prev.valid) {
+            more = snprintf(status_line + len, room,
+                            " prev_up=%d prev_phase=%d.%d prev_session_ms=%d prev_accept_ms=%d"
+                            " prev_tcpip_ms=%d prev_net_rx_ms=%d prev_uart_rx_ms=%d"
+                            " prev_rssi=-%d prev_heap_kib=%d prev_flags=%d"
+                            " prev_wifi_drop=%d prev_ps_off=%d\n",
+                            g01pro_status_int(prev.uptime_s),
+                            (int)prev.session_phase, (int)prev.accept_phase,
+                            (int)(prev.session_ds * 100u), (int)(prev.accept_ds * 100u),
+                            (int)(prev.tcpip_ds * 100u), (int)(prev.net_rx_ds * 100u),
+                            (int)(prev.uart_rx_ds * 100u),
+                            (int)prev.rssi_neg, (int)prev.heap_kib, (int)prev.flags,
+                            (int)prev.wifi_drop_recent, (int)prev.ps_off);
+        } else {
+            more = snprintf(status_line + len, room, " prev=none\n");
+        }
+        len = (more > 0 && more < room) ? len + more : (int)sizeof(status_line);
+    }
     /* A line that filled the buffer was cut short, so it is not sent. */
     if (len > 0 && len < (int)sizeof(status_line) - 1) {
         /* The send buffer of a new connection is empty, so this cannot wait. */
@@ -669,7 +977,7 @@ static void g01pro_status_answer(int fd)
     close(fd);
 }
 
-/* Kept out of line so the accept task's own code and stack frame stay as in r14. */
+/* Kept out of line so the accept task's own code and stack frame stay small. */
 static __attribute__((noinline)) void g01pro_status_poll(void)
 {
     TickType_t start = xTaskGetTickCount();
@@ -779,9 +1087,12 @@ static void g01pro_accept_task(void *param)
 
         g01pro_health_beat(G01PRO_BEAT_ACCEPT);
         /* Bounded: about 10 ms when no status client is waiting. */
+        accept_phase = G01PRO_APHASE_STATUS;
         g01pro_status_poll();
         g01pro_health_beat(G01PRO_BEAT_ACCEPT);
+        accept_phase = G01PRO_APHASE_ACCEPT;
         int fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_size);
+        accept_phase = G01PRO_APHASE_LOOP;
         if (fd < 0) {
             int err = g01pro_socket_error(server_fd);
             /* Timeout (EWOULDBLOCK) and aborted pending connections are normal. */
@@ -793,6 +1104,7 @@ static void g01pro_accept_task(void *param)
             vTaskDelay(pdMS_TO_TICKS(100));
             if (++listener_errors >= 5) {
                 printf("\n[G01Pro] Listener error %d, reopening\n", err);
+                accept_phase = G01PRO_APHASE_REOPEN;
                 close(server_fd);
                 while ((server_fd = g01pro_open_listener()) < 0) {
                     g01pro_health_beat(G01PRO_BEAT_ACCEPT);
@@ -807,6 +1119,7 @@ static void g01pro_accept_task(void *param)
         if (session_active) {
             /* Newest client wins: ask the current session to close and wait briefly. */
             stats.evictions++;
+            accept_phase = G01PRO_APHASE_EVICT;
             session_evict = 1;
             TickType_t start = xTaskGetTickCount();
             while (session_active && !g01pro_older_than(start, G01PRO_EVICT_WAIT_MS)) {
@@ -821,6 +1134,7 @@ static void g01pro_accept_task(void *param)
             }
         }
 
+        accept_phase = G01PRO_APHASE_START;
         g01pro_configure_client(fd);
         session_evict = 0;
         session_active = 1;
@@ -842,6 +1156,8 @@ void example_socket_tcp_trx_1(void)
     if ((crumb & 0xFFFF0000u) == G01PRO_BKUP_MAGIC) {
         stats.last_reset_cause = crumb & 0xFF;
     }
+    g01pro_snapshot_read(crumb);
+    /* REG1/3/4 are only trusted with the snapshot bit, so they need no clearing. */
     BKUP_Write(G01PRO_BKUP_CAUSE_REG, 0);
     stats.boot_reason = BOOT_Reason();
 
@@ -865,5 +1181,10 @@ void example_socket_tcp_trx_1(void)
     if (xTaskCreate(g01pro_health_task, "g01pro_hlth", 512, NULL,
                     tskIDLE_PRIORITY + 5, NULL) != pdPASS) {
         printf("\n[G01Pro] Health task create failed, watchdog not started\n");
+    }
+    /* r16: optional. Without it the status line reports rssi=-0. */
+    if (xTaskCreate(g01pro_rssi_task, "g01pro_rssi", 512, NULL,
+                    tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+        printf("\n[G01Pro] RSSI task create failed\n");
     }
 }
